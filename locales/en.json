@@ -17,6 +17,7 @@
     "already_added": "This module has already been added."
   },
   "warnings": {
-    "stale": "The meter values haven't changed for more than 3 minutes. Check that the meter encryption key is entered for the module in the smart-me portal and that the module is online."
+    "stale": "The meter values haven't changed for more than 3 minutes. Check that the meter encryption key is entered for the module in the smart-me portal and that the module is online.",
+    "stale_energy": "Power is updating, but the meter's kWh counters have stood still. If this warning does not clear by itself, compare with the numbers on the meter itself and in the smart-me portal."
   }
 }

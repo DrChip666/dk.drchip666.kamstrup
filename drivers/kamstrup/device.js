@@ -2,6 +2,7 @@
 
 const Homey = require('homey');
 const { ModbusTcpClient } = require('../../lib/ModbusTcpClient');
+const { EnergyFilter } = require('../../lib/EnergyFilter');
 const {
   BLOCKS, decodePower, decodePhases, decodeEnergy,
 } = require('../../lib/registers');
@@ -15,6 +16,8 @@ const FAILURES_BEFORE_UNAVAILABLE = 6;
 const PHASES = ['l1', 'l2', 'l3'];
 const STATUS_LOG_INTERVAL_MS = 60 * 1000;
 const STALE_WARNING_MS = 3 * 60 * 1000;
+const STALE_ENERGY_KWH = 2; // measured power that must have passed without the counters moving
+const MAX_POWER_SAMPLE_MS = 2 * 60 * 1000; // do not extrapolate a power reading across an outage
 
 class KamstrupDevice extends Homey.Device {
 
@@ -26,7 +29,10 @@ class KamstrupDevice extends Homey.Device {
     this.timer = null;
     this.stats = { ok: 0, failed: 0 };
     this.lastChangeAt = Date.now();
-    this.staleWarned = false;
+    this.activeWarning = null;
+    this.energyFilter = new EnergyFilter();
+    this.uncountedKwh = 0; // energy seen as power since the counters last moved
+    this.lastPowerAt = null;
     this.statusTimer = this.homey.setInterval(() => this.logStatus(), STATUS_LOG_INTERVAL_MS);
     await this.unsetWarning().catch(this.error); // a warning from before a restart may be outdated
 
@@ -100,15 +106,34 @@ class KamstrupDevice extends Homey.Device {
     this.log(`Last minute: ${ok} reads OK, ${failed} failed | power ${this.getCapabilityValue('measure_power')} W, `
       + `import ${this.getCapabilityValue('meter_power.imported')} kWh`);
 
+    if (ok > 0) this.updateWarning();
+  }
+
+  /** Shows, replaces or clears the warning about values that stand still. */
+  updateWarning() {
     const unchangedFor = Date.now() - this.lastChangeAt;
-    if (ok > 0 && unchangedFor > STALE_WARNING_MS && !this.staleWarned) {
+    let warning = null;
+    if (unchangedFor > STALE_WARNING_MS) {
       // The module keeps answering with its last decoded values when it can no longer
       // read the meter (for example a missing encryption key), so frozen values are
       // the only symptom. Show it on the device instead of displaying old numbers silently.
-      this.staleWarned = true;
-      this.log(`Warning: the module has returned identical values for ${Math.round(unchangedFor / 60000)} minutes.`);
-      this.setWarning(this.homey.__('warnings.stale')).catch(this.error);
+      warning = 'warnings.stale';
+    } else if (this.uncountedKwh > STALE_ENERGY_KWH) {
+      // Power is live, but the counters do not follow it.
+      warning = 'warnings.stale_energy';
     }
+    if (warning === this.activeWarning) return;
+
+    this.activeWarning = warning;
+    if (warning === null) {
+      this.log('Values are changing again.');
+      this.unsetWarning().catch(this.error);
+      return;
+    }
+    this.log(warning === 'warnings.stale'
+      ? `Warning: the module has returned identical values for ${Math.round(unchangedFor / 60000)} minutes.`
+      : `Warning: the energy counters have not moved while ${this.uncountedKwh.toFixed(1)} kWh was measured as power.`);
+    this.setWarning(this.homey.__(warning)).catch(this.error);
   }
 
   async ensureConnected(host) {
@@ -145,12 +170,23 @@ class KamstrupDevice extends Homey.Device {
     const buf = await this.client.readHoldingRegisters(block.start, block.count);
 
     if (step === 'power') {
-      await this.setIfChanged('measure_power', decodePower(buf));
+      const power = decodePower(buf);
+      this.countPower(power);
+      await this.setIfChanged('measure_power', power);
     } else if (step === 'phases') {
       await this.publishPhases(decodePhases(buf));
     } else if (step === 'energy') {
       await this.publishEnergy(decodeEnergy(buf));
     }
+  }
+
+  countPower(watts) {
+    const now = Date.now();
+    if (this.lastPowerAt !== null) {
+      const elapsed = Math.min(now - this.lastPowerAt, MAX_POWER_SAMPLE_MS);
+      this.uncountedKwh += (Math.abs(watts) / 1000) * (elapsed / 3600000);
+    }
+    this.lastPowerAt = now;
   }
 
   async publishPhases({ voltage, current }) {
@@ -173,29 +209,32 @@ class KamstrupDevice extends Homey.Device {
     }
   }
 
-  async publishEnergy({ imported, exported }) {
-    // Meter readings only ever increase. A lower value means a bad read, and
-    // passing it on would corrupt Homey Energy's statistics.
-    const oldImported = this.getCapabilityValue('meter_power.imported');
-    const oldExported = this.getCapabilityValue('meter_power.exported');
-    if ((oldImported !== null && imported < oldImported) || (oldExported !== null && exported < oldExported)) {
-      this.log(`Ignoring decreasing meter reading (import ${imported}, export ${exported})`);
-      return;
+  async publishEnergy(reading) {
+    // A wrong counter would corrupt Homey Energy's statistics, so unlikely readings
+    // are held back until the module has repeated them.
+    const published = {
+      imported: this.getCapabilityValue('meter_power.imported'),
+      exported: this.getCapabilityValue('meter_power.exported'),
+    };
+    const { accept, note } = this.energyFilter.check(published, reading);
+    if (note) this.log(note);
+    if (!accept) return;
+
+    const importChanged = await this.setIfChanged('meter_power.imported', reading.imported);
+    const exportChanged = await this.setIfChanged('meter_power.exported', reading.exported);
+    if (importChanged || exportChanged) {
+      this.uncountedKwh = 0;
+      if (this.activeWarning === 'warnings.stale_energy') this.updateWarning();
     }
-    await this.setIfChanged('meter_power.imported', imported);
-    await this.setIfChanged('meter_power.exported', exported);
   }
 
+  /** Returns whether the value was different from the one Homey already had. */
   async setIfChanged(capability, value) {
-    if (this.getCapabilityValue(capability) !== value) {
-      await this.setCapabilityValue(capability, value);
-      this.lastChangeAt = Date.now();
-      if (this.staleWarned) {
-        this.staleWarned = false;
-        this.log('Values are changing again.');
-        this.unsetWarning().catch(this.error);
-      }
-    }
+    if (this.getCapabilityValue(capability) === value) return false;
+    await this.setCapabilityValue(capability, value);
+    this.lastChangeAt = Date.now();
+    if (this.activeWarning === 'warnings.stale') this.updateWarning();
+    return true;
   }
 
   // --- lifecycle -------------------------------------------------------------

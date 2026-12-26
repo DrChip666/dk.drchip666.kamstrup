@@ -17,6 +17,7 @@
     "already_added": "Dette modul er allerede tilføjet."
   },
   "warnings": {
-    "stale": "Målerværdierne har ikke ændret sig i mere end 3 minutter. Kontrollér, at målerens krypteringsnøgle er indtastet for modulet i smart-me-portalen, og at modulet er online."
+    "stale": "Målerværdierne har ikke ændret sig i mere end 3 minutter. Kontrollér, at målerens krypteringsnøgle er indtastet for modulet i smart-me-portalen, og at modulet er online.",
+    "stale_energy": "Effekten opdateres, men målerens kWh-tællere har stået stille. Hvis advarslen ikke forsvinder af sig selv, så sammenlign med tallene på selve måleren og i smart-me-portalen."
   }
 }
